@@ -45,6 +45,45 @@ class TestFullyShardAutograd(FSDPTestContinuous):
                 param.grad.div_(group.size())
 
     @skip_if_lt_x_gpu(2)
+    def test_chunked_cpu_offload_accumulation(self):
+        if TEST_HPU:
+            self.skipTest("requires pinned host memory")
+        torch.manual_seed(42)
+        reference = nn.Linear(11, 17)
+        model = copy.deepcopy(reference)
+        fully_shard(reference, offload_policy=CPUOffloadPolicy())
+        fully_shard(
+            model, offload_policy=CPUOffloadPolicy(grad_accumulation_chunk_size=13)
+        )
+        torch.manual_seed(42 + self.rank)
+        inputs = [torch.randn(2, 11, device=device_type) for _ in range(4)]
+
+        # The final backward must make the CPU result visible before returning.
+        # Keep the same CPU gradient object across the non-final backwards.
+        first_grad = None
+        for i, inp in enumerate(inputs):
+            for module in (reference, model):
+                module.set_is_last_backward(i == len(inputs) - 1)
+                module(inp).square().sum().backward()
+            if first_grad is None:
+                first_grad = model.weight.grad
+            self.assertIs(model.weight.grad, first_grad)
+        for expected, actual in zip(reference.parameters(), model.parameters()):
+            self.assertEqual(
+                actual.grad.to_local(), expected.grad.to_local(), rtol=0, atol=0
+            )
+
+        # A newly registered hook can consume the existing gradient on CPU.
+        seen = []
+        model.weight.register_post_accumulate_grad_hook(
+            lambda p: seen.append(p.grad.to_local().clone())
+        )
+        for module in (reference, model):
+            module(inputs[0]).sum().backward()
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0], reference.weight.grad.to_local(), rtol=0, atol=0)
+
+    @skip_if_lt_x_gpu(2)
     def test_unused_forward_output(self):
         """
         Tests that gradients propagate when running a backward where some

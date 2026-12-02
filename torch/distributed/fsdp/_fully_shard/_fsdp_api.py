@@ -274,9 +274,23 @@ class CPUOffloadPolicy(OffloadPolicy):
             and for the copies to overlap with compute. However, the pinned
             memory cannot be used by other processes. Set this to ``False`` if
             you have insufficient CPU memory. (Default: ``True``)
+        grad_accumulation_chunk_size (int, optional): If set, accumulate into
+            existing pinned CPU gradient shards on the accelerator, staging at
+            most this many elements at a time. This trades an extra host-to-device
+            copy for removing a synchronous CPU addition from backward. Gradients
+            with post-accumulate hooks or noncontiguous storage use the CPU path.
+            The default (``None``) accumulates on CPU.
     """
 
     pin_memory: bool = True
+    grad_accumulation_chunk_size: int | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.grad_accumulation_chunk_size is not None
+            and self.grad_accumulation_chunk_size <= 0
+        ):
+            raise ValueError("grad_accumulation_chunk_size must be positive")
 
 
 @dataclass(eq=False, slots=True)

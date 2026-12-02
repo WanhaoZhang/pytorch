@@ -259,6 +259,11 @@ class FSDPParam:
         self.pin_memory = (
             self.offload_to_cpu and cast(CPUOffloadPolicy, offload_policy).pin_memory
         )
+        self.grad_accumulation_chunk_size = (
+            offload_policy.grad_accumulation_chunk_size
+            if isinstance(offload_policy, CPUOffloadPolicy)
+            else None
+        )
         self.grad_offload_event: torch.Event | None = None
         self._init_sharded_param(param, device, shard_placement_fn, mesh_info)
         if self.post_forward_mesh_info:

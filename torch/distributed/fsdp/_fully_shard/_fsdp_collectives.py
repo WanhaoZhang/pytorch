@@ -876,18 +876,9 @@ def foreach_reduce(
 
         # Accumulate the reduced gradients in each parameter's sharded dtype.
         for fsdp_param, new_sharded_grad in zip(fsdp_params, sharded_grads):
-            to_accumulate_grad = fsdp_param.sharded_param.grad is not None
             if fsdp_param.offload_to_cpu:
-                # Only overlap the D2H copy (copying to pinned memory) when no
-                # in-backward CPU consumer of the grad exists. Two such
-                # consumers suppress the overlap:
-                #   - Accumulating grads: the CPU add kernel depends on the
-                #     copy result and we cannot run the add as a callback.
-                #   - Post-accumulate-grad hooks: user code (e.g.
-                #     optimizer-in-backward) reads ``param.grad`` on CPU
-                #     synchronously. With ``non_blocking=True`` the hook would
-                #     observe in-flight pinned memory — silently wrong
-                #     optimizer updates.
+                # An in-backward CPU consumer (ordinary CPU accumulation or
+                # a post-accumulate hook) needs a completed D2H copy.
                 has_post_acc_grad_hook = bool(
                     getattr(
                         fsdp_param.sharded_param,
@@ -895,9 +886,34 @@ def foreach_reduce(
                         None,
                     )
                 )
+                existing_grad = fsdp_param.sharded_param.grad
+                chunk_size = fsdp_param.grad_accumulation_chunk_size
+                # A preceding non-final backward may still be writing the host
+                # shard, even if this backward takes the synchronous hook path.
+                if (
+                    chunk_size is not None
+                    and existing_grad is not None
+                    and fsdp_param.grad_offload_event is not None
+                ):
+                    post_reduce_stream.wait_event(fsdp_param.grad_offload_event)
+                if (
+                    chunk_size is not None
+                    and fsdp_param.pin_memory
+                    and not has_post_acc_grad_hook
+                    and isinstance(existing_grad, DTensor)
+                    and existing_grad._local_tensor.is_pinned()
+                    and existing_grad._local_tensor.is_contiguous()
+                    and new_sharded_grad.is_contiguous()
+                    and new_sharded_grad.device.type != "cpu"
+                ):
+                    _accumulate_offloaded_grad(
+                        existing_grad._local_tensor, new_sharded_grad, chunk_size
+                    )
+                    fsdp_param.grad_offload_event = post_reduce_stream.record_event()
+                    continue
                 non_blocking = (
                     fsdp_param.pin_memory
-                    and not to_accumulate_grad
+                    and existing_grad is None
                     and not has_post_acc_grad_hook
                 )
                 # Since the GPU sharded gradient is allocated in the RS stream
@@ -989,6 +1005,23 @@ def _reduce_single_rank(
         None,
         None,
     )
+
+
+def _accumulate_offloaded_grad(
+    cpu_grad: torch.Tensor, reduced_grad: torch.Tensor, chunk_size: int
+) -> None:
+    """Update pinned CPU storage in place on the current post-reduce stream."""
+    host = cpu_grad.view(-1)
+    incoming = reduced_grad.view(-1)
+    scratch = torch.empty(
+        min(chunk_size, host.numel()), dtype=host.dtype, device=incoming.device
+    )
+    for offset in range(0, host.numel(), chunk_size):
+        host_chunk = host[offset : offset + chunk_size]
+        staged = scratch[: host_chunk.numel()]
+        staged.copy_(host_chunk, non_blocking=True)
+        staged.add_(incoming[offset : offset + chunk_size])
+        host_chunk.copy_(staged, non_blocking=True)
 
 
 def _accumulate_sharded_grad(fsdp_param: FSDPParam, grad: torch.Tensor) -> None:
